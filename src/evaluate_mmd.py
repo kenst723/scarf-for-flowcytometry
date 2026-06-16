@@ -174,3 +174,134 @@ def plot_mmd_results(results: Dict[str, float], output_path: str = None):
     else:
         plt.show()
     plt.close()
+
+
+def evaluate_umap_quality(X_high, X_low, k=10, n_subsample=3000, random_state=42):
+    """
+    UMAP埋め込みの品質を評価する。
+
+    高次元空間と低次元（2D）空間の間で、局所的な近傍構造がどの程度保存されているかを
+    3つの指標で測定する。全指標とも 1.0 が理想（完璧な構造保存）。
+
+    Args:
+        X_high (np.ndarray): 高次元データ (n_samples, n_features)
+        X_low (np.ndarray): UMAP埋め込み後の低次元データ (n_samples, 2)
+        k (int): 評価に使用する近傍数（UMAPの n_neighbors と揃えることを推奨）
+        n_subsample (int): 計算コスト削減のためのサブサンプル数
+        random_state (int): 乱数シード
+
+    Returns:
+        dict: 以下の指標を含む辞書
+            - trustworthiness: 2Dで近傍のデータが高次元でも近傍だったか (1.0が理想)
+            - continuity: 高次元で近傍のデータが2Dでも近傍か (1.0が理想)
+            - knn_preservation: k近傍の重なり率 (1.0が理想)
+            - k: 使用した近傍数
+            - n_samples_evaluated: 評価に使用したサンプル数
+    """
+    from sklearn.manifold import trustworthiness as sklearn_trustworthiness
+
+    rng = np.random.default_rng(random_state)
+
+    n = len(X_high)
+    if n > n_subsample:
+        idx = rng.choice(n, n_subsample, replace=False)
+        X_high = X_high[idx]
+        X_low = X_low[idx]
+        n = n_subsample
+
+    # k がサンプル数を超えないようにする
+    k_actual = min(k, n - 1)
+    if k_actual < 1:
+        print("  [UMAP Quality] Warning: Not enough samples for evaluation.")
+        return {
+            'trustworthiness': float('nan'),
+            'continuity': float('nan'),
+            'knn_preservation': float('nan'),
+            'k': k_actual,
+            'n_samples_evaluated': n
+        }
+
+    # 1. Trustworthiness (sklearn built-in)
+    #    2D空間上で近傍に配置されたデータが、高次元でも本当に近傍だったかを測る。
+    #    低いほど「偽の近傍（False Neighbors）」が多いことを意味する。
+    trust = sklearn_trustworthiness(X_high, X_low, n_neighbors=k_actual)
+
+    # 2. Continuity (Venna & Kaski, 2006)
+    #    高次元で近傍だったデータが、2D空間でも近傍として保存されているかを測る。
+    #    低いほど、元の構造が2Dで引き裂かれている（tearing）。
+    cont = _compute_continuity(X_high, X_low, k=k_actual)
+
+    # 3. KNN Preservation Rate
+    #    高次元と2Dのk近傍集合がどれだけ重なっているかの単純な割合。
+    knn_pres = _compute_knn_preservation(X_high, X_low, k=k_actual)
+
+    return {
+        'trustworthiness': trust,
+        'continuity': cont,
+        'knn_preservation': knn_pres,
+        'k': k_actual,
+        'n_samples_evaluated': n
+    }
+
+
+def _compute_continuity(X_high, X_low, k=10):
+    """
+    Continuity (Venna & Kaski, 2006):
+    高次元空間で近傍だったデータペアが、2D空間でも近傍として保存されているかを測る。
+
+    1.0 が理想。低いほど、元の構造が2Dで引き裂かれている（tearing）。
+    """
+    from sklearn.neighbors import NearestNeighbors
+    from scipy.spatial.distance import cdist
+
+    n = len(X_high)
+
+    # 高次元でのk近傍 (self除外)
+    nn_high = NearestNeighbors(n_neighbors=k + 1, algorithm='auto').fit(X_high)
+    idx_high = nn_high.kneighbors(X_high, return_distance=False)[:, 1:]
+
+    # 低次元でのk近傍 (self除外)
+    nn_low = NearestNeighbors(n_neighbors=k + 1, algorithm='auto').fit(X_low)
+    idx_low = nn_low.kneighbors(X_low, return_distance=False)[:, 1:]
+
+    # 低次元での全ペアのランクを計算
+    # rank 0 = 自分自身, rank 1 = 最近傍, ..., rank k = k番目の近傍
+    D_low = cdist(X_low, X_low)
+    ranks_low = np.argsort(np.argsort(D_low, axis=1), axis=1)
+
+    # Continuity penalty: 高次元で近傍なのに2Dでは近傍でないデータに対するペナルティ
+    penalty = 0.0
+    for i in range(n):
+        high_set = set(idx_high[i])
+        low_set = set(idx_low[i])
+        missed = high_set - low_set
+        for j in missed:
+            penalty += ranks_low[i, j] - k
+
+    normalization = n * k * (2 * n - 3 * k - 1)
+    if normalization == 0:
+        return 1.0
+
+    return 1.0 - (2.0 / normalization) * penalty
+
+
+def _compute_knn_preservation(X_high, X_low, k=10):
+    """
+    KNN Preservation Rate:
+    高次元と2Dでk近傍がどれだけ一致しているかの割合。
+
+    1.0 が理想（完全一致）。ランダムな埋め込みでは k/n に近づく。
+    """
+    from sklearn.neighbors import NearestNeighbors
+
+    nn_high = NearestNeighbors(n_neighbors=k + 1, algorithm='auto').fit(X_high)
+    idx_high = nn_high.kneighbors(X_high, return_distance=False)[:, 1:]
+
+    nn_low = NearestNeighbors(n_neighbors=k + 1, algorithm='auto').fit(X_low)
+    idx_low = nn_low.kneighbors(X_low, return_distance=False)[:, 1:]
+
+    overlap = 0
+    for i in range(len(X_high)):
+        overlap += len(set(idx_high[i]) & set(idx_low[i]))
+
+    return overlap / (len(X_high) * k)

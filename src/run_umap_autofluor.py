@@ -252,15 +252,20 @@ def run_umap_autofluor(neg_dir, stain_dir, output_path, stain_name="PI",
         
         unmixer = get_unmixer(method, X_neg, X_stain, date_str=date_str, scatter_neg=scatter_neg)
         
-        if method in ['poisson', 'poisson_glm']:
-            # For dynamic AF, we must use remove_stain_component because S_AF isn't static
+        if method in ['poisson', 'poisson_glm', 'vae']:
+            # VAE等の非線形モデルは、出力がデノイズされている場合があるため、
+            # 比較基準であるNegativeデータも同じモデルを通してAF成分を抽出する
+            X_neg_to_umap = unmixer.remove_stain_component(X_neg, scatter_val=scatter_neg)
             X_to_umap = unmixer.remove_stain_component(X_stain, scatter_val=scatter_stain)
         else:
+            X_neg_to_umap = X_neg
             X_to_umap = unmixer.remove_stain_component(X_stain, scatter_val=scatter_stain)
             
+        X_neg_to_umap = np.maximum(X_neg_to_umap, 0)
         X_to_umap = np.maximum(X_to_umap, 0)
     else:
         print("  Warning: Unmixed CSV data not found for all samples. Falling back to raw spectra.")
+        X_neg_to_umap = X_neg
         X_to_umap = X_stain
         
         stain_col = None
@@ -291,7 +296,7 @@ def run_umap_autofluor(neg_dir, stain_dir, output_path, stain_name="PI",
     window_length = 7  # Must be odd
     polyorder = 2
     
-    X_neg_smooth = savgol_filter(X_neg, window_length, polyorder, axis=1)
+    X_neg_smooth = savgol_filter(X_neg_to_umap, window_length, polyorder, axis=1)
     X_to_umap_smooth = savgol_filter(X_to_umap, window_length, polyorder, axis=1)
     
     # Prevent negative values caused by the polynomial fit
@@ -353,6 +358,58 @@ def run_umap_autofluor(neg_dir, stain_dir, output_path, stain_name="PI",
     umap_coords_combined = reducer.transform(X_combined_scaled)
     umap_neg = umap_coords_combined[:len(X_neg)]
     umap_stain = umap_coords_combined[len(X_neg):]
+
+    # =========================================================================
+    # 5.1. Evaluating UMAP Embedding Quality
+    # =========================================================================
+    print("\n" + "=" * 60)
+    print("Step 5.1: Evaluating UMAP Embedding Quality...")
+    print("=" * 60)
+    from src.evaluate_mmd import evaluate_umap_quality
+
+    umap_k = 10  # UMAPの n_neighbors と揃える
+
+    # Training data (Negative) の構造保存度
+    print(f"  [Training] Evaluating structure preservation for Negative data (k={umap_k})...")
+    try:
+        umap_quality_neg = evaluate_umap_quality(
+            X_high=X_neg_scaled, X_low=umap_neg,
+            k=umap_k, n_subsample=3000, random_state=seed
+        )
+        print(f"    Trustworthiness:    {umap_quality_neg['trustworthiness']:.4f}")
+        print(f"    Continuity:         {umap_quality_neg['continuity']:.4f}")
+        print(f"    KNN Preservation:   {umap_quality_neg['knn_preservation']:.4f}")
+        print(f"    (k={umap_quality_neg['k']}, n_evaluated={umap_quality_neg['n_samples_evaluated']})")
+    except Exception as e:
+        umap_quality_neg = None
+        print(f"    [Failed]: {e}")
+
+    # Test data (Unmixed AF) の構造保存度
+    print(f"  [Test] Evaluating structure preservation for Unmixed AF data (k={umap_k})...")
+    try:
+        umap_quality_stain = evaluate_umap_quality(
+            X_high=X_to_umap_scaled, X_low=umap_stain,
+            k=umap_k, n_subsample=3000, random_state=seed
+        )
+        print(f"    Trustworthiness:    {umap_quality_stain['trustworthiness']:.4f}")
+        print(f"    Continuity:         {umap_quality_stain['continuity']:.4f}")
+        print(f"    KNN Preservation:   {umap_quality_stain['knn_preservation']:.4f}")
+        print(f"    (k={umap_quality_stain['k']}, n_evaluated={umap_quality_stain['n_samples_evaluated']})")
+    except Exception as e:
+        umap_quality_stain = None
+        print(f"    [Failed]: {e}")
+
+    # Training vs Test の比較による汎化性の判定
+    if umap_quality_neg is not None and umap_quality_stain is not None:
+        trust_diff = abs(umap_quality_neg['trustworthiness'] - umap_quality_stain['trustworthiness'])
+        cont_diff = abs(umap_quality_neg['continuity'] - umap_quality_stain['continuity'])
+        print(f"\n  --- Generalization Summary ---")
+        print(f"  Trustworthiness diff (Train-Test): {trust_diff:.4f}")
+        print(f"  Continuity diff (Train-Test):      {cont_diff:.4f}")
+        if trust_diff < 0.03 and cont_diff < 0.03:
+            print(f"  ✓ UMAP多様体はテストデータに良く汎化しています。")
+        else:
+            print(f"  ⚠ テストデータの構造保存度が学習データと乖離しています。多様体の適合性を要確認。")
 
     # =========================================================================
     # 5.5. Validating Unmixing Quality via 2D UMAP MMD

@@ -392,9 +392,9 @@ def main():
     parser.add_argument('--rack', type=str, required=True,
                         help='ラック名 (例: "24 Tube Rack (5mL) - 1")')
     parser.add_argument('--method', type=str,
-                        choices=['poisson', 'poisson_glm', 'ols'],
+                        choices=['poisson', 'poisson_glm', 'ols', 'vae'],
                         default='ols',
-                        help='アンミキシング手法 (poisson, poisson_glm, ols)')
+                        help='アンミキシング手法 (poisson, poisson_glm, ols, vae)')
     parser.add_argument('--retrain', action='store_true',
                         help='キャッシュされた学習済みモデルを使わず再学習する')
 

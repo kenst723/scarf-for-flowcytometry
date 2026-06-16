@@ -29,6 +29,11 @@ def get_unmixer(method, X_neg, X_stain,
         # CPU実行時の高速化のため、初期推定(max_iter=0)のみを使用し反復最適化をスキップ
         unmixer = PoissonUnmixer(method=method, max_iter=0)
         unmixer.fit(X_neg, X_stain, scatter_neg=scatter_neg)
+
+    elif method == 'vae':
+        from src.unmix_vae import VAEUnmixer
+        unmixer = VAEUnmixer(latent_dim=10, epochs=300, beta=0.1)
+        unmixer.fit(X_neg, X_stain, scatter_neg=scatter_neg)
         
     else:
         raise ValueError(f"Unknown method: {method}")
