@@ -20,7 +20,7 @@ import fcsparser
 
 # プロジェクトルートを path に追加
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import COFACTOR
+from config import COFACTOR, apply_publication_style
 
 
 def plot_histogram(fcs_file, output_image, stain_name, cofactor=None, bins=256):
@@ -67,6 +67,7 @@ def plot_histogram(fcs_file, output_image, stain_name, cofactor=None, bins=256):
     transformed = np.arcsinh(raw_values / cofactor)
 
     # --- 4. プロット ---
+    apply_publication_style()
     fig, ax = plt.subplots(figsize=(8, 5))
 
     ax.hist(transformed, bins=bins, color='#5B8BD4', edgecolor='none', alpha=0.85)

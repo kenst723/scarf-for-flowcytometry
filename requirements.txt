@@ -5,6 +5,10 @@ scikit-learn
 torch
 fcsparser
 umap-learn
+trimap
+pacmap
+fa2-modified
+networkx
 tqdm
 streamlit
 plotly

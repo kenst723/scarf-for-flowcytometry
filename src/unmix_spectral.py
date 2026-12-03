@@ -8,6 +8,7 @@ from src.unmix_factory import get_unmixer
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from config import apply_publication_style
 
 try:
     import torch
@@ -30,6 +31,7 @@ def save_unmixing_plot(raw_af_vals, raw_stain_vals, af_vals, stain_vals, stain_n
     af_plot = np.arcsinh(af_vals / 150.0)
     stain_plot = np.arcsinh(stain_vals / 150.0)
     
+    apply_publication_style()
     fig, axes = plt.subplots(1, 2, figsize=(12, 5.5), dpi=150, sharex=True, sharey=True)
     
     # Left: Raw data

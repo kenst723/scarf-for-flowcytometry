@@ -25,7 +25,7 @@ try:
 except ImportError:
     HAS_CUML = False
 
-from config import COFACTOR
+from config import COFACTOR, apply_publication_style
 from src.convert import convert_sraw_to_csv
 
 
@@ -516,7 +516,7 @@ def run_umap_autofluor(neg_dir, stain_dir, output_path, stain_name="PI",
     # Generate Matplotlib PNG if png_output_path is specified
     if png_output_path:
         import matplotlib.pyplot as plt
-        plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
+        apply_publication_style()
         fig_mpl, axes = plt.subplots(1, 3, figsize=(18, 5.5), dpi=200, sharex=True, sharey=True, layout="constrained")
         
         # Left: Negative Control

@@ -5,6 +5,10 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from typing import Tuple, Dict
 from sklearn.metrics import silhouette_score
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import apply_publication_style
 
 def calculate_mmd(X: torch.Tensor, Y: torch.Tensor, sigma: float = None) -> Tuple[float, float]:
     """
@@ -145,6 +149,7 @@ def plot_mmd_results(results: Dict[str, float], output_path: str = None):
     null_mmds = results["null_mmds"]
     p_value = results["p_value"]
     
+    apply_publication_style()
     plt.figure(figsize=(10, 6), dpi=150)
     
     sns.histplot(null_mmds, bins=30, kde=True, color='skyblue', stat='density', 

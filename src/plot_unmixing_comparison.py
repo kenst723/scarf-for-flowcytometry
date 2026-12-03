@@ -31,6 +31,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from src.unmix_spectral import PoissonUnmixer, get_spectral_features
 from src.unmix_factory import get_unmixer
+from config import apply_publication_style
 
 
 def _render_density_panel(ax, data, wl_values, title, cmap, intensity_bins, vmax_global=None):
@@ -74,7 +75,7 @@ def _render_density_panel(ax, data, wl_values, title, cmap, intensity_bins, vmax
     ax.set_xticklabels(tick_positions + 1)
     
     ax.set_yscale('log')
-    ax.set_ylabel('Intensity (Log10)', fontsize=10)
+    ax.set_ylabel('Intensity (a.u., Log10)', fontsize=10)
     ax.set_title(title, fontsize=12, fontweight='bold')
     ax.set_facecolor('white')
 
@@ -153,6 +154,8 @@ def plot_unmixing_comparison(neg_csv_path, stain_csv_path, output_path,
         
         x_n = np.maximum(x_n, 0)
         x_u = np.maximum(x_u, 0)
+
+        apply_publication_style()
 
         cmap = copy.copy(plt.get_cmap('jet'))
         cmap.set_bad(color='white')

@@ -23,10 +23,10 @@ import fcsparser
 # プロジェクトルートを path に追加
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import WAVELENGTH_MULTIPLIERS, RESULTS_DIR, find_sraw_files
-from src.parse_sraw import parse_sraw_interleaved
+from src.parse_sraw import parse_sraw
 
 
-def convert_sraw_to_csv(filepath, output_dir=None):
+def convert_sraw_to_csv(filepath, output_dir=None, save_csv=True):
     """
     .sraw ファイルを CSV に変換する。
 
@@ -36,25 +36,32 @@ def convert_sraw_to_csv(filepath, output_dir=None):
         .sraw ファイルのパス
     output_dir : str, optional
         出力先ディレクトリ。None の場合は RESULTS_DIR 直下に出力する。
+    save_csv : bool, default True
+        True の場合は CSV を書き出し、False の場合はディスク出力をスキップして
+        DataFrame のみをインメモリで返す。
 
     Returns
     -------
-    str
-        生成された CSV ファイルのパス
+    tuple[str | None, str | None, pd.DataFrame, pd.DataFrame]
+        (csv_path_ch, csv_path_wl, df_ch, df_wl)
     """
-    result = parse_sraw_interleaved(filepath)
+    result = parse_sraw(filepath)
 
     num_events = result['num_events']
     num_channels = result['num_channels']
     channel_names = result['channel_names']
     wavelengths = result['wavelengths']
-    data = result['data']  # (num_events, 3, num_channels)
-
+    
     # ---------------------------------------------------------
     # Wavelength 正規化
     # ---------------------------------------------------------
     multipliers = np.array(WAVELENGTH_MULTIPLIERS)
-    wavelength_data = data * multipliers
+    
+    area_ch = result['data']['Intensity - Area']
+    height_ch = result['data']['Intensity - Height']
+    
+    area_wl = area_ch * multipliers
+    height_wl = height_ch * multipliers
 
     # ---------------------------------------------------------
     # カラム名の構築
@@ -71,11 +78,6 @@ def convert_sraw_to_csv(filepath, output_dir=None):
         cols_wl.append(f'Area_{wl:.1f}nm')
     for wl in wavelengths:
         cols_wl.append(f'Height_{wl:.1f}nm')
-
-    area_ch = data[:, 0, :]
-    height_ch = data[:, 1, :]
-    area_wl = wavelength_data[:, 0, :]
-    height_wl = wavelength_data[:, 1, :]
 
     df_ch = pd.DataFrame(np.hstack([area_ch, height_ch]), columns=cols_ch)
     df_wl = pd.DataFrame(np.hstack([area_wl, height_wl]), columns=cols_wl)
@@ -114,6 +116,9 @@ def convert_sraw_to_csv(filepath, output_dir=None):
                 print(f"    Warning: Event count mismatch. SRAW={num_events}, FCS={len(df_fcs)}. Skipping FCS merge.")
         except Exception as e:
             print(f"    Warning: Failed to parse FCS file {fcs_file}: {e}")
+
+    if not save_csv:
+        return None, None, df_ch, df_wl
 
     # 出力先の決定
     if output_dir is None:

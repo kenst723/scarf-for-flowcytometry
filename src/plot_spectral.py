@@ -19,6 +19,10 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 import copy
 
+# プロジェクトルートを path に追加
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import apply_publication_style
+
 
 def plot_spectral_density(csv_path, output_path):
     """
@@ -39,6 +43,7 @@ def plot_spectral_density(csv_path, output_path):
     data_wl = df[area_wl_cols].values
     wl_values = [float(c.replace('Area_', '').replace('nm', '')) for c in area_wl_cols]
 
+    apply_publication_style()
     fig, ax1 = plt.subplots(1, 1, figsize=(8, 6))
 
     # Custom colormap to make 0 counts transparent/white like the official software
@@ -83,7 +88,7 @@ def plot_spectral_density(csv_path, output_path):
         ax.set_xticklabels(['420', '515', '610', '705', '800'], fontsize=11)
 
         ax.set_yscale('log')
-        ax.set_ylabel('Intensity', fontsize=11)
+        ax.set_ylabel('Intensity (a.u., Log10)', fontsize=11)
         ax.set_title(title, fontsize=13, fontweight='bold')
 
         # White background
