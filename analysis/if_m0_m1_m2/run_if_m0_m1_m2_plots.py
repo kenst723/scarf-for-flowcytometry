@@ -27,6 +27,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 sys.path.insert(0, PROJECT_ROOT)
 
 from config import COFACTOR, RESULTS_DIR, apply_publication_style
+from src.gating import apply_gate_mask, load_gate_json
 
 DEFAULT_CSV_PATH = os.path.join(
     RESULTS_DIR,
@@ -79,8 +80,9 @@ def load_and_filter_csv(
     cofactor: float,
     min_fsc: float,
     min_ssc: float,
+    gate_dict: dict = None,
 ) -> pd.DataFrame:
-    """CSV を読み込み、FSC-A / SSC-A 下限フィルタと ArcSinh 変換列を適用する。"""
+    """CSV を読み込み、FSC-A / SSC-A ゲート（閾値または 2D ゲート JSON）と ArcSinh 変換列を適用する。"""
     if not os.path.isfile(csv_path):
         raise FileNotFoundError(f"結合 CSV が見つかりません: {csv_path}")
 
@@ -92,16 +94,24 @@ def load_and_filter_csv(
         if col not in df.columns:
             raise KeyError(f"必須カラム '{col}' が CSV に存在しません。")
 
-    mask = pd.Series(True, index=df.index)
-    if min_fsc is not None:
-        mask &= df["FSC - Area"] > min_fsc
-    if min_ssc is not None:
-        mask &= df["SSC - Area"] > min_ssc
+    if gate_dict is not None:
+        mask = apply_gate_mask(df, gate_dict)
+    else:
+        mask = pd.Series(True, index=df.index)
+        if min_fsc is not None:
+            mask &= df["FSC - Area"] > min_fsc
+        if min_ssc is not None:
+            mask &= df["SSC - Area"] > min_ssc
     filtered = df[mask].copy()
     if filtered.empty:
         raise ValueError("散乱光フィルタ後に残存イベントがありません。")
 
-    filtered["condition"] = filtered["condition"].astype(str)
+    filtered["condition"] = (
+        filtered["condition"]
+        .astype(str)
+        .str.rstrip(".")
+        .replace({"coStained": "co", "costained": "co", "co_stained": "co"})
+    )
     filtered["_cd86_trans"] = np.arcsinh(filtered[COL_CD86].values / cofactor)
     filtered["_cd206_trans"] = np.arcsinh(filtered[COL_CD206].values / cofactor)
     return filtered
@@ -115,15 +125,11 @@ def _compute_quantile_limits(arrays: list, q_low: float, q_high: float, margin_f
     return (float(lo - span * margin_frac), float(hi + span * margin_frac))
 
 
-def _draw_m0_stained_gate_panel(
+def _draw_gate_histogram_panel(
     ax,
-    m0_trans: np.ndarray,
-    tg_trans: np.ndarray,
-    m0_raw: np.ndarray,
-    tg_raw: np.ndarray,
-    m0_label: str,
-    tg_label: str,
-    tg_color: str,
+    trace_specs: list,
+    ref_trans: np.ndarray,
+    ref_label: str,
     percentile: float,
     xlim: tuple,
     bin_edges: np.ndarray,
@@ -131,21 +137,18 @@ def _draw_m0_stained_gate_panel(
     xlabel: str,
     title: str,
     show_ylabel: bool = True,
-):
-    """基準 M0 単染色の上位パーセンタイルを閾値としたシンプル比較ヒストグラムを描画する。"""
-    thr = float(np.percentile(m0_trans, percentile))
-    pct_m0 = float(100.0 * np.mean(m0_trans > thr))
-    pct_tg = float(100.0 * np.mean(tg_trans > thr))
-    med_m0 = float(np.median(m0_raw))
-    med_tg = float(np.median(tg_raw))
+) -> tuple:
+    """基準配列の上位パーセンタイルを閾値とした単染色比較ヒストグラムを描画する。"""
+    thr = float(np.percentile(ref_trans, percentile))
+    pct_results = []
 
-    traces = [
-        (m0_trans, GROUP_COLORS["M0"], f"{m0_label} (Med={med_m0:,.0f}, Pos={pct_m0:.1f}%)"),
-        (tg_trans, tg_color, f"{tg_label} (Med={med_tg:,.0f}, Pos={pct_tg:.1f}%)"),
-    ]
-    for vals, color, label in traces:
-        ax.hist(vals, bins=bin_edges, histtype="stepfilled", alpha=0.22, color=color)
-        ax.hist(vals, bins=bin_edges, histtype="step", linewidth=1.8, color=color, label=label)
+    for vals_t, vals_r, color, name_label in trace_specs:
+        pct_pos = float(100.0 * np.mean(vals_t > thr))
+        med_raw = float(np.median(vals_r))
+        pct_results.append(pct_pos)
+        label = f"{name_label} (Med={med_raw:,.0f}, Pos={pct_pos:.1f}%)"
+        ax.hist(vals_t, bins=bin_edges, histtype="stepfilled", alpha=0.22, color=color)
+        ax.hist(vals_t, bins=bin_edges, histtype="step", linewidth=1.8, color=color, label=label)
 
     ax.axvline(thr, color="#222222", linestyle="--", linewidth=1.5, zorder=5)
 
@@ -186,9 +189,9 @@ def _draw_m0_stained_gate_panel(
     x_mid = 0.5 * (xlim[0] + xlim[1])
     legend_loc = "upper left" if thr > x_mid else "upper right"
     leg = ax.legend(
-        title=f"Gate: {m0_label} p{percentile:g} (Thr={thr:.2f})",
+        title=f"Gate: {ref_label} p{percentile:g} (Thr={thr:.2f})",
         title_fontsize=8.5,
-        fontsize=8.5,
+        fontsize=8.3,
         loc=legend_loc,
         frameon=True,
         facecolor="white",
@@ -197,7 +200,16 @@ def _draw_m0_stained_gate_panel(
     )
     leg.set_zorder(10)
 
-    return thr, pct_m0, pct_tg
+    return thr, pct_results
+
+
+def _has_all_single_stain_groups(df: pd.DataFrame) -> bool:
+    """全表現型 (M0/M1/M2) に CD86 と CD206 の両単染色データが揃っているか判定する。"""
+    for cond in ("CD86", "CD206"):
+        for g in GROUP_ORDER:
+            if df[(df["group"] == g) & (df["condition"] == cond)].empty:
+                return False
+    return True
 
 
 def generate_single_stain_histograms(
@@ -207,19 +219,25 @@ def generate_single_stain_histograms(
     bins: int,
     percentiles: list,
 ) -> pd.DataFrame:
-    """histograms/ 配下に単染色比較ヒストグラム一式と histogram_summary.csv を生成する。"""
+    """histograms/ 配下に単染色比較ヒストグラム一式 (M0基準 / M1vsM2反対極 / 3群重ね描き) と histogram_summary.csv を生成する。"""
     hist_dir = os.path.join(output_dir, "histograms")
     os.makedirs(hist_dir, exist_ok=True)
 
-    pair_configs = [
+    rows = []
+
+    # ------------------------------------------------------------------
+    # 1. 従来どおりの M0 単染色基準 2群比較 (M1@PE-Cy7 vs M0, M2@AF488 vs M0)
+    # ------------------------------------------------------------------
+    m0_pair_configs = [
         {
             "key": "M1_PE_Cy7",
             "slug": "M0_vs_M1_PE_Cy7",
             "cond": "CD86",
+            "ref_group": "M0",
             "target_group": "M1",
             "raw_col": COL_CD86,
             "trans_col": "_cd86_trans",
-            "m0_label": "M0 CD86 (PE-Cy7)",
+            "ref_label": "M0 CD86 (PE-Cy7)",
             "tg_label": "M1 CD86 (PE-Cy7)",
             "title": "M1@PE-Cy7 vs M0@PE-Cy7 (CD86)",
             "xlabel": f"{COL_CD86} (ArcSinh, cofactor={cofactor:g})",
@@ -228,144 +246,300 @@ def generate_single_stain_histograms(
             "key": "M2_AF488",
             "slug": "M0_vs_M2_AF488",
             "cond": "CD206",
+            "ref_group": "M0",
             "target_group": "M2",
             "raw_col": COL_CD206,
             "trans_col": "_cd206_trans",
-            "m0_label": "M0 CD206 (AF488)",
+            "ref_label": "M0 CD206 (AF488)",
             "tg_label": "M2 CD206 (AF488)",
             "title": "M2@AF488 vs M0@AF488 (CD206)",
             "xlabel": f"{COL_CD206} (ArcSinh, cofactor={cofactor:g})",
         },
     ]
 
-    prepared = {}
-    for cfg in pair_configs:
-        sub_m0 = df[(df["group"] == "M0") & (df["condition"] == cfg["cond"])]
-        sub_tg = df[(df["group"] == cfg["target_group"]) & (df["condition"] == cfg["cond"])]
-        if sub_m0.empty or sub_tg.empty:
-            raise ValueError(f"必須データ '{cfg['key']}' が見つかりません。")
+    def _run_2group_suite(pair_configs: list, pair_filename_tpl: str, suptitle_tpl: str, y_mult: float):
+        prepared = {}
+        for cfg in pair_configs:
+            sub_ref = df[(df["group"] == cfg["ref_group"]) & (df["condition"] == cfg["cond"])]
+            sub_tg = df[(df["group"] == cfg["target_group"]) & (df["condition"] == cfg["cond"])]
+            if sub_ref.empty or sub_tg.empty:
+                raise ValueError(f"必須データ '{cfg['key']}' が見つかりません。")
 
-        m0_t = sub_m0[cfg["trans_col"]].values
-        tg_t = sub_tg[cfg["trans_col"]].values
-        m0_r = sub_m0[cfg["raw_col"]].values
-        tg_r = sub_tg[cfg["raw_col"]].values
+            ref_t = sub_ref[cfg["trans_col"]].values
+            tg_t = sub_tg[cfg["trans_col"]].values
+            ref_r = sub_ref[cfg["raw_col"]].values
+            tg_r = sub_tg[cfg["raw_col"]].values
 
-        xlim = _compute_quantile_limits([m0_t, tg_t], q_low=0.05, q_high=99.95, margin_frac=0.06)
-        bin_edges = np.linspace(xlim[0], xlim[1], bins + 1)
-        max_c = max(int(np.histogram(m0_t, bins=bin_edges)[0].max()), int(np.histogram(tg_t, bins=bin_edges)[0].max()))
-        y_upper = max(10, int(np.ceil(max_c * 1.26)))
+            xlim = _compute_quantile_limits([ref_t, tg_t], q_low=0.05, q_high=99.95, margin_frac=0.06)
+            bin_edges = np.linspace(xlim[0], xlim[1], bins + 1)
+            max_c = max(int(np.histogram(ref_t, bins=bin_edges)[0].max()), int(np.histogram(tg_t, bins=bin_edges)[0].max()))
+            y_upper = max(10, int(np.ceil(max_c * y_mult)))
 
-        prepared[cfg["key"]] = {
-            "cfg": cfg,
-            "sub_m0": sub_m0,
-            "sub_tg": sub_tg,
-            "m0_t": m0_t,
-            "tg_t": tg_t,
-            "m0_r": m0_r,
-            "tg_r": tg_r,
-            "xlim": xlim,
-            "bin_edges": bin_edges,
-            "y_upper": y_upper,
-        }
+            prepared[cfg["key"]] = {
+                "cfg": cfg,
+                "sub_ref": sub_ref,
+                "sub_tg": sub_tg,
+                "ref_t": ref_t,
+                "tg_t": tg_t,
+                "ref_r": ref_r,
+                "tg_r": tg_r,
+                "xlim": xlim,
+                "bin_edges": bin_edges,
+                "y_upper": y_upper,
+            }
 
-    # 各パーセンタイルで単体図と 1×2 並列図を出力
-    stats_by_pair = {cfg["key"]: {} for cfg in pair_configs}
-    for pct in percentiles:
-        pct_tag = f"p{int(pct)}"
+        stats_by_pair = {cfg["key"]: {} for cfg in pair_configs}
+        for pct in percentiles:
+            pct_tag = f"p{int(pct)}"
 
-        # 単体図 2 枚
+            for cfg in pair_configs:
+                d = prepared[cfg["key"]]
+                fig, ax = plt.subplots(figsize=(7.8, 4.9), dpi=200)
+                trace_specs = [
+                    (d["ref_t"], d["ref_r"], GROUP_COLORS[cfg["ref_group"]], cfg["ref_label"]),
+                    (d["tg_t"], d["tg_r"], GROUP_COLORS[cfg["target_group"]], cfg["tg_label"]),
+                ]
+                thr, [p_ref, p_tg] = _draw_gate_histogram_panel(
+                    ax=ax,
+                    trace_specs=trace_specs,
+                    ref_trans=d["ref_t"],
+                    ref_label=cfg["ref_label"],
+                    percentile=pct,
+                    xlim=d["xlim"],
+                    bin_edges=d["bin_edges"],
+                    y_upper=d["y_upper"],
+                    xlabel=cfg["xlabel"],
+                    title=f"{cfg['title']} — Gate {pct_tag}",
+                    show_ylabel=True,
+                )
+                stats_by_pair[cfg["key"]][pct] = (thr, p_ref, p_tg)
+                plt.tight_layout()
+                out_single = os.path.join(hist_dir, f"hist_{cfg['slug']}_{pct_tag}.png")
+                fig.savefig(out_single, dpi=200, bbox_inches="tight")
+                plt.close(fig)
+                print(
+                    f"  Saved: {out_single} | Thr={thr:.2f} | "
+                    f"{cfg['ref_group']}={p_ref:.1f}%, {cfg['target_group']}={p_tg:.1f}%"
+                )
+
+            fig, axes = plt.subplots(1, 2, figsize=(14.4, 5.0), dpi=200)
+            for idx, cfg in enumerate(pair_configs):
+                d = prepared[cfg["key"]]
+                trace_specs = [
+                    (d["ref_t"], d["ref_r"], GROUP_COLORS[cfg["ref_group"]], cfg["ref_label"]),
+                    (d["tg_t"], d["tg_r"], GROUP_COLORS[cfg["target_group"]], cfg["tg_label"]),
+                ]
+                _draw_gate_histogram_panel(
+                    ax=axes[idx],
+                    trace_specs=trace_specs,
+                    ref_trans=d["ref_t"],
+                    ref_label=cfg["ref_label"],
+                    percentile=pct,
+                    xlim=d["xlim"],
+                    bin_edges=d["bin_edges"],
+                    y_upper=d["y_upper"],
+                    xlabel=cfg["xlabel"],
+                    title=cfg["title"],
+                    show_ylabel=(idx == 0),
+                )
+            fig.suptitle(suptitle_tpl.format(pct_tag=pct_tag), fontsize=13.5, fontweight="bold", y=1.02)
+            plt.tight_layout()
+            out_pair = os.path.join(hist_dir, pair_filename_tpl.format(pct_tag=pct_tag))
+            fig.savefig(out_pair, dpi=200, bbox_inches="tight")
+            plt.close(fig)
+            print(f"  Saved: {out_pair}")
+
         for cfg in pair_configs:
             d = prepared[cfg["key"]]
-            fig, ax = plt.subplots(figsize=(7.8, 4.9), dpi=200)
-            thr, p_m0, p_tg = _draw_m0_stained_gate_panel(
-                ax=ax,
-                m0_trans=d["m0_t"],
-                tg_trans=d["tg_t"],
-                m0_raw=d["m0_r"],
-                tg_raw=d["tg_r"],
-                m0_label=cfg["m0_label"],
-                tg_label=cfg["tg_label"],
-                tg_color=GROUP_COLORS[cfg["target_group"]],
-                percentile=pct,
-                xlim=d["xlim"],
-                bin_edges=d["bin_edges"],
-                y_upper=d["y_upper"],
-                xlabel=cfg["xlabel"],
-                title=f"{cfg['title']} — Gate {pct_tag}",
-                show_ylabel=True,
-            )
-            stats_by_pair[cfg["key"]][pct] = (thr, p_m0, p_tg)
-            plt.tight_layout()
-            out_single = os.path.join(hist_dir, f"hist_{cfg['slug']}_{pct_tag}.png")
-            fig.savefig(out_single, dpi=200, bbox_inches="tight")
-            plt.close(fig)
-            print(f"  Saved: {out_single} | Thr={thr:.2f} | M0={p_m0:.1f}%, {cfg['target_group']}={p_tg:.1f}%")
+            fmo_sample = d["sub_ref"]["sample_name"].iloc[0]
+            thr95, p95_ref, p95_tg = stats_by_pair[cfg["key"]].get(95.0, (float("nan"), float("nan"), float("nan")))
+            thr99, p99_ref, p99_tg = stats_by_pair[cfg["key"]].get(99.0, (float("nan"), float("nan"), float("nan")))
 
-        # 1×2 並列比較図
-        fig, axes = plt.subplots(1, 2, figsize=(14.4, 5.0), dpi=200)
-        for idx, cfg in enumerate(pair_configs):
-            d = prepared[cfg["key"]]
-            _draw_m0_stained_gate_panel(
-                ax=axes[idx],
-                m0_trans=d["m0_t"],
-                tg_trans=d["tg_t"],
-                m0_raw=d["m0_r"],
-                tg_raw=d["tg_r"],
-                m0_label=cfg["m0_label"],
-                tg_label=cfg["tg_label"],
-                tg_color=GROUP_COLORS[cfg["target_group"]],
-                percentile=pct,
-                xlim=d["xlim"],
-                bin_edges=d["bin_edges"],
-                y_upper=d["y_upper"],
-                xlabel=cfg["xlabel"],
-                title=cfg["title"],
-                show_ylabel=(idx == 0),
-            )
-        fig.suptitle(
-            f"Single-Stain Comparison vs M0 Stained Control ({pct_tag}) — Gated & After Unmixing",
-            fontsize=13.5,
-            fontweight="bold",
-            y=1.02,
+            for sub, grp, pos95, pos99 in (
+                (d["sub_ref"], cfg["ref_group"], p95_ref, p99_ref),
+                (d["sub_tg"], cfg["target_group"], p95_tg, p99_tg),
+            ):
+                vals_r = sub[cfg["raw_col"]].values
+                vals_t = sub[cfg["trans_col"]].values
+                rows.append(
+                    {
+                        "comparison": cfg["key"],
+                        "marker_column": cfg["raw_col"],
+                        "well": sub["well"].iloc[0],
+                        "group": grp,
+                        "condition": cfg["cond"],
+                        "sample_name": sub["sample_name"].iloc[0],
+                        "n_events": len(sub),
+                        "raw_median": float(np.median(vals_r)),
+                        "arcsinh_median": float(np.median(vals_t)),
+                        "fmo_control_sample": fmo_sample,
+                        "thr_p95_arcsinh": thr95,
+                        "pos_pct_p95": pos95,
+                        "thr_p99_arcsinh": thr99,
+                        "pos_pct_p99": pos99,
+                    }
+                )
+
+    _run_2group_suite(
+        m0_pair_configs,
+        pair_filename_tpl="hist_M1_M2_pair_{pct_tag}_1x2.png",
+        suptitle_tpl="Single-Stain Comparison vs M0 Stained Control ({pct_tag}) — Gated & After Unmixing",
+        y_mult=1.26,
+    )
+
+    # ------------------------------------------------------------------
+    # 2. 全6単染色ウェル (A02/B02/C02, A03/B03/C03) が揃っている場合:
+    #    (a) M1 vs M2 反対極直接比較 (p95 / p99)
+    #    (b) M0 / M1 / M2 3群重ね描き (p95 / p99)
+    # ------------------------------------------------------------------
+    if _has_all_single_stain_groups(df):
+        opp_pair_configs = [
+            {
+                "key": "M1_vs_M2_PE_Cy7",
+                "slug": "M2ref_vs_M1_PE_Cy7",
+                "cond": "CD86",
+                "ref_group": "M2",
+                "target_group": "M1",
+                "raw_col": COL_CD86,
+                "trans_col": "_cd86_trans",
+                "ref_label": "M2 CD86 (PE-Cy7)",
+                "tg_label": "M1 CD86 (PE-Cy7)",
+                "title": "M1@PE-Cy7 vs M2@PE-Cy7 (CD86)",
+                "xlabel": f"{COL_CD86} (ArcSinh, cofactor={cofactor:g})",
+            },
+            {
+                "key": "M2_vs_M1_AF488",
+                "slug": "M1ref_vs_M2_AF488",
+                "cond": "CD206",
+                "ref_group": "M1",
+                "target_group": "M2",
+                "raw_col": COL_CD206,
+                "trans_col": "_cd206_trans",
+                "ref_label": "M1 CD206 (AF488)",
+                "tg_label": "M2 CD206 (AF488)",
+                "title": "M2@AF488 vs M1@AF488 (CD206)",
+                "xlabel": f"{COL_CD206} (ArcSinh, cofactor={cofactor:g})",
+            },
+        ]
+        _run_2group_suite(
+            opp_pair_configs,
+            pair_filename_tpl="hist_opposite_pole_M1_vs_M2_{pct_tag}_1x2.png",
+            suptitle_tpl="Single-Stain Opposite-Pole Comparison (M1 vs M2, {pct_tag}) — Gated & After Unmixing",
+            y_mult=1.34,
         )
-        plt.tight_layout()
-        out_pair = os.path.join(hist_dir, f"hist_M1_M2_pair_{pct_tag}_1x2.png")
-        fig.savefig(out_pair, dpi=200, bbox_inches="tight")
-        plt.close(fig)
-        print(f"  Saved: {out_pair}")
 
-    # サマリー CSV
-    rows = []
-    for cfg in pair_configs:
-        d = prepared[cfg["key"]]
-        fmo_sample = d["sub_m0"]["sample_name"].iloc[0]
-        thr95, p95_m0, p95_tg = stats_by_pair[cfg["key"]].get(95.0, (float("nan"), float("nan"), float("nan")))
-        thr99, p99_m0, p99_tg = stats_by_pair[cfg["key"]].get(99.0, (float("nan"), float("nan"), float("nan")))
+        # (b) M0 / M1 / M2 3群重ね描き
+        overlay_configs = [
+            {
+                "key": "3groups_PE_Cy7",
+                "cond": "CD86",
+                "ref_group": "M2",
+                "raw_col": COL_CD86,
+                "trans_col": "_cd86_trans",
+                "ref_label": "M2 CD86",
+                "title": "CD86 Single-Stain: M0 vs M1 vs M2 (PE-Cy7)",
+                "xlabel": f"{COL_CD86} (ArcSinh, cofactor={cofactor:g})",
+            },
+            {
+                "key": "3groups_AF488",
+                "cond": "CD206",
+                "ref_group": "M1",
+                "raw_col": COL_CD206,
+                "trans_col": "_cd206_trans",
+                "ref_label": "M1 CD206",
+                "title": "CD206 Single-Stain: M0 vs M1 vs M2 (AF488)",
+                "xlabel": f"{COL_CD206} (ArcSinh, cofactor={cofactor:g})",
+            },
+        ]
+        ov_prepared = {}
+        for cfg in overlay_configs:
+            subs = {g: df[(df["group"] == g) & (df["condition"] == cfg["cond"])] for g in GROUP_ORDER}
+            arrays_t = [subs[g][cfg["trans_col"]].values for g in GROUP_ORDER]
+            xlim = _compute_quantile_limits(arrays_t, q_low=0.05, q_high=99.95, margin_frac=0.06)
+            bin_edges = np.linspace(xlim[0], xlim[1], bins + 1)
+            max_c = max(int(np.histogram(arr, bins=bin_edges)[0].max()) for arr in arrays_t)
+            y_upper = max(10, int(np.ceil(max_c * 1.38)))
+            ov_prepared[cfg["key"]] = {
+                "cfg": cfg,
+                "subs": subs,
+                "xlim": xlim,
+                "bin_edges": bin_edges,
+                "y_upper": y_upper,
+            }
 
-        for sub, grp, pos95, pos99 in (
-            (d["sub_m0"], "M0", p95_m0, p99_m0),
-            (d["sub_tg"], cfg["target_group"], p95_tg, p99_tg),
-        ):
-            vals_r = sub[cfg["raw_col"]].values
-            vals_t = sub[cfg["trans_col"]].values
-            rows.append(
-                {
-                    "comparison": cfg["key"],
-                    "marker_column": cfg["raw_col"],
-                    "well": sub["well"].iloc[0],
-                    "group": grp,
-                    "condition": cfg["cond"],
-                    "sample_name": sub["sample_name"].iloc[0],
-                    "n_events": len(sub),
-                    "raw_median": float(np.median(vals_r)),
-                    "arcsinh_median": float(np.median(vals_t)),
-                    "fmo_control_sample": fmo_sample,
-                    "thr_p95_arcsinh": thr95,
-                    "pos_pct_p95": pos95,
-                    "thr_p99_arcsinh": thr99,
-                    "pos_pct_p99": pos99,
-                }
+        ov_stats = {cfg["key"]: {} for cfg in overlay_configs}
+        for pct in percentiles:
+            pct_tag = f"p{int(pct)}"
+            fig, axes = plt.subplots(1, 2, figsize=(14.8, 5.2), dpi=200)
+            for idx, cfg in enumerate(overlay_configs):
+                d = ov_prepared[cfg["key"]]
+                subs = d["subs"]
+                trace_specs = [
+                    (
+                        subs[g][cfg["trans_col"]].values,
+                        subs[g][cfg["raw_col"]].values,
+                        GROUP_COLORS[g],
+                        f"{g} {cfg['cond']}",
+                    )
+                    for g in GROUP_ORDER
+                ]
+                ref_t = subs[cfg["ref_group"]][cfg["trans_col"]].values
+                thr, pct_list = _draw_gate_histogram_panel(
+                    ax=axes[idx],
+                    trace_specs=trace_specs,
+                    ref_trans=ref_t,
+                    ref_label=cfg["ref_label"],
+                    percentile=pct,
+                    xlim=d["xlim"],
+                    bin_edges=d["bin_edges"],
+                    y_upper=d["y_upper"],
+                    xlabel=cfg["xlabel"],
+                    title=cfg["title"],
+                    show_ylabel=(idx == 0),
+                )
+                ov_stats[cfg["key"]][pct] = (thr, dict(zip(GROUP_ORDER, pct_list)))
+
+            fig.suptitle(
+                f"Single-Stain 3-Group Overlay (M0 / M1 / M2, Gate: Opposite-Pole {pct_tag}) — Gated & After Unmixing",
+                fontsize=13.2,
+                fontweight="bold",
+                y=1.02,
             )
+            plt.tight_layout()
+            out_ov = os.path.join(hist_dir, f"hist_3groups_M0_M1_M2_{pct_tag}_1x2.png")
+            fig.savefig(out_ov, dpi=200, bbox_inches="tight")
+            plt.close(fig)
+            print(f"  Saved: {out_ov}")
+
+        for cfg in overlay_configs:
+            d = ov_prepared[cfg["key"]]
+            subs = d["subs"]
+            fmo_sample = subs[cfg["ref_group"]]["sample_name"].iloc[0]
+            thr95, p95_map = ov_stats[cfg["key"]].get(95.0, (float("nan"), {}))
+            thr99, p99_map = ov_stats[cfg["key"]].get(99.0, (float("nan"), {}))
+            for g in GROUP_ORDER:
+                sub = subs[g]
+                vals_r = sub[cfg["raw_col"]].values
+                vals_t = sub[cfg["trans_col"]].values
+                rows.append(
+                    {
+                        "comparison": cfg["key"],
+                        "marker_column": cfg["raw_col"],
+                        "well": sub["well"].iloc[0],
+                        "group": g,
+                        "condition": cfg["cond"],
+                        "sample_name": sub["sample_name"].iloc[0],
+                        "n_events": len(sub),
+                        "raw_median": float(np.median(vals_r)),
+                        "arcsinh_median": float(np.median(vals_t)),
+                        "fmo_control_sample": fmo_sample,
+                        "thr_p95_arcsinh": thr95,
+                        "pos_pct_p95": p95_map.get(g, float("nan")),
+                        "thr_p99_arcsinh": thr99,
+                        "pos_pct_p99": p99_map.get(g, float("nan")),
+                    }
+                )
+
     df_summary = pd.DataFrame(rows)
     summary_path = os.path.join(output_dir, "histogram_summary.csv")
     df_summary.to_csv(summary_path, index=False)
@@ -569,6 +743,8 @@ def main():
     parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR, help="出力ディレクトリ")
     parser.add_argument("--min-fsc", type=float, default=200000.0, help="FSC - Area 下限閾値")
     parser.add_argument("--min-ssc", type=float, default=200000.0, help="SSC - Area 下限閾値")
+    parser.add_argument("--no-gate", action="store_true", help="入力 CSV に対して追加の散乱光フィルタを掛けない")
+    parser.add_argument("--gate-json", type=str, default=None, help="GUI等で作成した2Dゲート JSON ファイルパス")
     parser.add_argument("--cofactor", type=float, default=COFACTOR, help="ArcSinh cofactor")
     parser.add_argument("--bins", type=int, default=200, help="ヒストグラムのビン数")
     parser.add_argument(
@@ -584,7 +760,12 @@ def main():
     configure_japanese_font()
     os.makedirs(args.output_dir, exist_ok=True)
 
-    df = load_and_filter_csv(args.csv, cofactor=args.cofactor, min_fsc=args.min_fsc, min_ssc=args.min_ssc)
+    gate_dict = None if args.no_gate else (load_gate_json(args.gate_json) if args.gate_json else None)
+    fsc_th = None if args.no_gate else args.min_fsc
+    ssc_th = None if args.no_gate else args.min_ssc
+    df = load_and_filter_csv(
+        args.csv, cofactor=args.cofactor, min_fsc=fsc_th, min_ssc=ssc_th, gate_dict=gate_dict
+    )
     generate_single_stain_histograms(
         df, args.output_dir, cofactor=args.cofactor, bins=args.bins, percentiles=args.percentiles
     )

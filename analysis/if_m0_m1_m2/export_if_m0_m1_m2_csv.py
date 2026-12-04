@@ -19,6 +19,7 @@ sys.path.insert(0, PROJECT_ROOT)
 
 from config import DATA_DIR, RESULTS_DIR
 from src.convert import convert_sraw_to_csv
+from src.gating import apply_gate_mask, describe_gate, find_gate_json_in_dir, load_gate_json, save_gate_json
 from src.run_umap_autofluor import find_sraw_fcs_pairs
 
 DEFAULT_BEFORE_DIR = os.path.join(
@@ -50,6 +51,8 @@ def parse_sample_metadata(sraw_path: str) -> dict:
         condition = "Unknown"
 
     condition = condition.rstrip(".")
+    if condition.lower() in ("co", "costained", "co_stained"):
+        condition = "co"
     sample_name = f"{well}_{group}_{condition}"
     return {
         "well": well,
@@ -65,16 +68,18 @@ def export_stage_csv(
     stage: str,
     min_fsc: float = None,
     min_ssc: float = None,
+    gate_dict: dict = None,
 ) -> str:
     """
     指定ディレクトリ内の .sraw/.fcs ペアを変換・結合し、
-    散乱光ゲートを適用したウェル別 CSV と全ウェル結合 CSV を出力する。
+    散乱光ゲート（閾値または 2D ゲート JSON）を適用したウェル別 CSV と全ウェル結合 CSV を出力する。
     """
     pairs = find_sraw_fcs_pairs(data_dir)
     if not pairs:
         raise FileNotFoundError(f".sraw/.fcs ペアが見つかりません: {data_dir}")
 
-    gated_suffix = "_gated" if (min_fsc is not None or min_ssc is not None) else ""
+    has_gate = gate_dict is not None or min_fsc is not None or min_ssc is not None
+    gated_suffix = "_gated" if has_gate else ""
     stage_dir_name = f"{STAGE_DIR_NAMES[stage]}{gated_suffix}"
     stage_out_dir = os.path.join(output_dir, stage_dir_name)
     wells_dir = os.path.join(stage_out_dir, "wells")
@@ -83,7 +88,11 @@ def export_stage_csv(
     frames = []
     fcs_cols = []
     spectral_cols = []
-    print(f"[{stage_dir_name}] Found {len(pairs)} .sraw/.fcs pair(s) in: {data_dir}\n")
+    print(f"[{stage_dir_name}] Found {len(pairs)} .sraw/.fcs pair(s) in: {data_dir}")
+    if gate_dict is not None:
+        print(f"  Applying 2D gate: {describe_gate(gate_dict)}\n")
+    else:
+        print(f"  Applying threshold gate: min_fsc={min_fsc}, min_ssc={min_ssc}\n")
 
     for sraw_path, fcs_path in pairs:
         meta_info = parse_sample_metadata(sraw_path)
@@ -131,11 +140,14 @@ def export_stage_csv(
             raise ValueError(f"Duplicate columns detected in {sample_name}: {dups}")
 
         total_n = len(df_merged)
-        mask = pd.Series(True, index=df_merged.index)
-        if min_fsc is not None:
-            mask &= df_merged["FSC - Area"] > min_fsc
-        if min_ssc is not None:
-            mask &= df_merged["SSC - Area"] > min_ssc
+        if gate_dict is not None:
+            mask = apply_gate_mask(df_merged, gate_dict)
+        else:
+            mask = pd.Series(True, index=df_merged.index)
+            if min_fsc is not None:
+                mask &= df_merged["FSC - Area"] > min_fsc
+            if min_ssc is not None:
+                mask &= df_merged["SSC - Area"] > min_ssc
         df_merged = df_merged[mask].reset_index(drop=True)
 
         well_csv_path = os.path.join(wells_dir, f"{sample_name}.csv")
@@ -157,6 +169,8 @@ def export_stage_csv(
     df_combined = pd.concat(frames, ignore_index=True)
     combined_csv_path = os.path.join(stage_out_dir, f"combined_{stage_dir_name}.csv")
     df_combined.to_csv(combined_csv_path, index=False)
+    if gate_dict is not None:
+        save_gate_json(gate_dict, os.path.join(stage_out_dir, "fsc_ssc_gate.json"))
 
     print("\n" + "=" * 60)
     print(f"[{stage_dir_name}] Combined CSV saved: {combined_csv_path}")
@@ -196,6 +210,12 @@ def main():
         help="散乱光ゲートを適用しない",
     )
     parser.add_argument(
+        "--gate-json",
+        type=str,
+        default=None,
+        help="GUI等で作成した2Dゲート JSON ファイルパス ('auto' でデータフォルダ内を自動検出)",
+    )
+    parser.add_argument(
         "--before-dir",
         type=str,
         default=DEFAULT_BEFORE_DIR,
@@ -218,10 +238,32 @@ def main():
     fsc_th = None if args.no_gate else args.min_fsc
     ssc_th = None if args.no_gate else args.min_ssc
 
+    def _resolve_gate(target_dir: str):
+        if args.no_gate or not args.gate_json:
+            return None
+        if args.gate_json == "auto":
+            found = find_gate_json_in_dir(target_dir)
+            return load_gate_json(found) if found else None
+        return load_gate_json(args.gate_json)
+
     if args.stage in ("before", "both"):
-        export_stage_csv(args.before_dir, args.output_dir, stage="before", min_fsc=fsc_th, min_ssc=ssc_th)
+        export_stage_csv(
+            args.before_dir,
+            args.output_dir,
+            stage="before",
+            min_fsc=fsc_th,
+            min_ssc=ssc_th,
+            gate_dict=_resolve_gate(args.before_dir),
+        )
     if args.stage in ("after", "both"):
-        export_stage_csv(args.after_dir, args.output_dir, stage="after", min_fsc=fsc_th, min_ssc=ssc_th)
+        export_stage_csv(
+            args.after_dir,
+            args.output_dir,
+            stage="after",
+            min_fsc=fsc_th,
+            min_ssc=ssc_th,
+            gate_dict=_resolve_gate(args.after_dir),
+        )
 
 
 if __name__ == "__main__":

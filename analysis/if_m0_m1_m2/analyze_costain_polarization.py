@@ -61,6 +61,7 @@ from analysis.if_m0_m1_m2.run_if_m0_m1_m2_plots import (
     load_and_filter_csv,
 )
 from config import COFACTOR, RESULTS_DIR, apply_publication_style
+from src.gating import load_gate_json
 
 DEFAULT_CSV_PATH = os.path.join(
     RESULTS_DIR,
@@ -736,9 +737,11 @@ def plot_fig2_effect_sizes(df_uni: pd.DataFrame, output_dir: str):
             va="bottom",
             fontsize=8.5,
             color="#222222",
+            bbox=dict(boxstyle="round,pad=0.1", facecolor="white", edgecolor="none", alpha=0.85),
+            zorder=6,
         )
 
-    ax.set_xlim(-1.08, 1.08)
+    ax.set_xlim(-1.18, 1.18)
     ax.set_ylim(-0.6, len(sub) - 0.3)
     ax.set_yticks(y_pos)
     ax.set_yticklabels(sub["label"], fontsize=10)
@@ -750,12 +753,20 @@ def plot_fig2_effect_sizes(df_uni: pd.DataFrame, output_dir: str):
     # 右: Fold Change
     ax = axes[1]
     ax.axvline(1.0, color="#333333", linestyle="--", linewidth=1.2, zorder=1)
+    finite_hi = sub["fc_ci95_hi"][np.isfinite(sub["fc_ci95_hi"])]
+    max_fc = float(finite_hi.max()) if not finite_hi.empty else 2.0
+    max_fc = max(max_fc, 1.5)
     for idx, row in sub.iterrows():
         c = colors[idx]
+        fc_val = float(row["fold_change_raw"])
+        lo_val = float(row["fc_ci95_lo"])
+        hi_val = float(row["fc_ci95_hi"])
+        if not (np.isfinite(fc_val) and np.isfinite(lo_val) and np.isfinite(hi_val)):
+            continue
         ax.errorbar(
-            row["fold_change_raw"],
+            fc_val,
             idx,
-            xerr=[[row["fold_change_raw"] - row["fc_ci95_lo"]], [row["fc_ci95_hi"] - row["fold_change_raw"]]],
+            xerr=[[max(0.0, fc_val - lo_val)], [max(0.0, hi_val - fc_val)]],
             fmt="s",
             color=c,
             ecolor=c,
@@ -764,20 +775,27 @@ def plot_fig2_effect_sizes(df_uni: pd.DataFrame, output_dir: str):
             markersize=6.5,
             zorder=3,
         )
+        if fc_val < 0.18 * max_fc:
+            x_pos = max(fc_val, 0.02 * max_fc)
+            ha_align = "left"
+        else:
+            x_pos = fc_val
+            ha_align = "center"
         ax.text(
-            row["fold_change_raw"],
+            x_pos,
             idx + 0.22,
-            f"{row['fold_change_raw']:.2f}× [{row['fc_ci95_lo']:.2f}–{row['fc_ci95_hi']:.2f}]",
-            ha="center",
+            f"{fc_val:.2f}× [{lo_val:.2f}–{hi_val:.2f}]",
+            ha=ha_align,
             va="bottom",
             fontsize=8.5,
             color="#222222",
+            bbox=dict(boxstyle="round,pad=0.1", facecolor="white", edgecolor="none", alpha=0.85),
+            zorder=6,
         )
 
-    max_fc = float(sub["fc_ci95_hi"].max())
-    ax.set_xlim(0.0, max_fc * 1.18)
+    ax.set_xlim(0.0, max_fc * 1.22)
     ax.set_xlabel("Median Fold Change (Raw Intensity Ratio, 95% CI)", fontsize=11)
-    ax.set_title("Specificity of Median Fold Change\n(M1 → CD86↑, M2 → CD206↑)", fontsize=11, fontweight="bold")
+    ax.set_title("Median Fold Change (Raw Intensity Ratio)\nDashed line: 1.0× (No Change)", fontsize=11, fontweight="bold")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
@@ -878,6 +896,264 @@ def plot_fig3_quadrant_baseline(df_co: pd.DataFrame, quad_summary: dict, output_
 
     fig.suptitle("M0_co Baseline Quadrant Analysis of Co-stain Polarization (Gated, After Unmixing)", fontsize=13.5, fontweight="bold")
     out_path = os.path.join(output_dir, "fig3_costain_m0_baseline_quadrants.png")
+    fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved: {out_path}")
+
+
+TRUE_FMO_QUADRANT_ORDER = ["Q3_Double_neg", "Q4_CD86_pos", "Q1_CD206_pos", "Q2_Double_pos"]
+TRUE_FMO_QUADRANT_LABELS = {
+    "Q3_Double_neg": "CD86- CD206- (Q3)",
+    "Q4_CD86_pos": "CD86+ CD206- (Q4)",
+    "Q1_CD206_pos": "CD86- CD206+ (Q1)",
+    "Q2_Double_pos": "CD86+ CD206+ (Q2)",
+}
+TRUE_FMO_QUADRANT_COLORS = {
+    "Q3_Double_neg": "#B0B7C3",
+    "Q4_CD86_pos": "#D95F5F",
+    "Q1_CD206_pos": "#54A24B",
+    "Q2_Double_pos": "#9467BD",
+}
+
+
+def has_true_fmo_controls(df_all: pd.DataFrame) -> bool:
+    """全表現型 (M0/M1/M2) に真の表現型一致 FMO (CD86 単染色 & CD206 単染色) が揃っているか判定する。"""
+    for g in GROUP_ORDER:
+        has_cd86_fmo = not df_all[(df_all["group"] == g) & (df_all["condition"] == "CD206")].empty
+        has_cd206_fmo = not df_all[(df_all["group"] == g) & (df_all["condition"] == "CD86")].empty
+        if not (has_cd86_fmo and has_cd206_fmo):
+            return False
+    return True
+
+
+def _classify_true_fmo_quadrants(x: np.ndarray, y: np.ndarray, x_thr: float, y_thr: float) -> np.ndarray:
+    """表現型一致 FMO 閾値に基づき 4 象限ラベル配列を返す。"""
+    labels = np.empty(len(x), dtype=object)
+    labels[(x <= x_thr) & (y <= y_thr)] = "Q3_Double_neg"
+    labels[(x > x_thr) & (y <= y_thr)] = "Q4_CD86_pos"
+    labels[(x <= x_thr) & (y > y_thr)] = "Q1_CD206_pos"
+    labels[(x > x_thr) & (y > y_thr)] = "Q2_Double_pos"
+    return labels
+
+
+def run_true_fmo_quadrant_analysis(df_all: pd.DataFrame, df_co: pd.DataFrame, output_dir: str) -> tuple:
+    """表現型一致 FMO (p95 / p99) を閾値とした 4 象限 chi^2 / Cramer's V / Fisher 正確検定を実行する。"""
+    rows = []
+    fmo_summary = {}
+
+    for q in (95.0, 99.0):
+        thresholds = {}
+        group_counts = {}
+        ctab = np.zeros((len(GROUP_ORDER), len(TRUE_FMO_QUADRANT_ORDER)), dtype=int)
+
+        for r_idx, g in enumerate(GROUP_ORDER):
+            fmo_cd86 = df_all[(df_all["group"] == g) & (df_all["condition"] == "CD206")]
+            fmo_cd206 = df_all[(df_all["group"] == g) & (df_all["condition"] == "CD86")]
+            x_thr = float(np.percentile(fmo_cd86["_cd86_trans"].values, q))
+            y_thr = float(np.percentile(fmo_cd206["_cd206_trans"].values, q))
+            thresholds[g] = {
+                "x_thr": x_thr,
+                "y_thr": y_thr,
+                "cd86_fmo_sample": str(fmo_cd86["sample_name"].iloc[0]),
+                "cd206_fmo_sample": str(fmo_cd206["sample_name"].iloc[0]),
+            }
+
+            sub_g = df_co[df_co["group"] == g]
+            q_labels = _classify_true_fmo_quadrants(
+                sub_g["_cd86_trans"].values, sub_g["_cd206_trans"].values, x_thr, y_thr
+            )
+            counts = {qname: int(np.sum(q_labels == qname)) for qname in TRUE_FMO_QUADRANT_ORDER}
+            group_counts[g] = counts
+            for c_idx, qname in enumerate(TRUE_FMO_QUADRANT_ORDER):
+                ctab[r_idx, c_idx] = counts[qname]
+
+        chi2, chi2_p, dof, _ = stats.chi2_contingency(ctab)
+        n_total = int(ctab.sum())
+        cramers_v = float(np.sqrt(chi2 / (n_total * (min(ctab.shape) - 1))))
+
+        for g in GROUP_ORDER:
+            n_g = sum(group_counts[g].values())
+            cnts = group_counts[g]
+            rows.append(
+                {
+                    "fmo_percentile": q,
+                    "test_type": "chi2_3x4_distribution",
+                    "comparison": g,
+                    "target_gate": "all_4_quadrants",
+                    "cd86_fmo_sample": thresholds[g]["cd86_fmo_sample"],
+                    "cd206_fmo_sample": thresholds[g]["cd206_fmo_sample"],
+                    "cd86_thr_arcsinh": thresholds[g]["x_thr"],
+                    "cd206_thr_arcsinh": thresholds[g]["y_thr"],
+                    "n_events": n_g,
+                    "Q3_Double_neg_pct": 100.0 * cnts["Q3_Double_neg"] / n_g,
+                    "Q4_CD86_pos_pct": 100.0 * cnts["Q4_CD86_pos"] / n_g,
+                    "Q1_CD206_pos_pct": 100.0 * cnts["Q1_CD206_pos"] / n_g,
+                    "Q2_Double_pos_pct": 100.0 * cnts["Q2_Double_pos"] / n_g,
+                    "total_CD86_pos_pct": 100.0 * (cnts["Q2_Double_pos"] + cnts["Q4_CD86_pos"]) / n_g,
+                    "total_CD206_pos_pct": 100.0 * (cnts["Q1_CD206_pos"] + cnts["Q2_Double_pos"]) / n_g,
+                    "chi2_stat": float(chi2),
+                    "chi2_dof": int(dof),
+                    "cramers_V": cramers_v,
+                    "odds_ratio": float("nan"),
+                    "or_ci95_lo": float("nan"),
+                    "or_ci95_hi": float("nan"),
+                    "p_value": float(chi2_p),
+                }
+            )
+
+        for g1, g2, cmp_label in [("M1", "M0", "M1 vs M0"), ("M2", "M0", "M2 vs M0"), ("M2", "M1", "M2 vs M1")]:
+            n_1 = sum(group_counts[g1].values())
+            n_2 = sum(group_counts[g2].values())
+            cnt1 = group_counts[g1]
+            cnt2 = group_counts[g2]
+            targets = [
+                ("CD206_pos_total", cnt1["Q1_CD206_pos"] + cnt1["Q2_Double_pos"], cnt2["Q1_CD206_pos"] + cnt2["Q2_Double_pos"]),
+                ("Q2_Double_pos", cnt1["Q2_Double_pos"], cnt2["Q2_Double_pos"]),
+            ]
+            for tname, a, c in targets:
+                b = n_1 - a
+                d = n_2 - c
+                or_val, or_lo, or_hi, f_p = _fisher_or_with_ci(a, b, c, d)
+                rows.append(
+                    {
+                        "fmo_percentile": q,
+                        "test_type": "fisher_2x2",
+                        "comparison": cmp_label,
+                        "target_gate": tname,
+                        "cd86_fmo_sample": thresholds[g1]["cd86_fmo_sample"],
+                        "cd206_fmo_sample": thresholds[g1]["cd206_fmo_sample"],
+                        "cd86_thr_arcsinh": thresholds[g1]["x_thr"],
+                        "cd206_thr_arcsinh": thresholds[g1]["y_thr"],
+                        "n_events": n_1,
+                        "Q3_Double_neg_pct": 100.0 * cnt1["Q3_Double_neg"] / n_1,
+                        "Q4_CD86_pos_pct": 100.0 * cnt1["Q4_CD86_pos"] / n_1,
+                        "Q1_CD206_pos_pct": 100.0 * cnt1["Q1_CD206_pos"] / n_1,
+                        "Q2_Double_pos_pct": 100.0 * cnt1["Q2_Double_pos"] / n_1,
+                        "total_CD86_pos_pct": 100.0 * (cnt1["Q2_Double_pos"] + cnt1["Q4_CD86_pos"]) / n_1,
+                        "total_CD206_pos_pct": 100.0 * (cnt1["Q1_CD206_pos"] + cnt1["Q2_Double_pos"]) / n_1,
+                        "chi2_stat": float("nan"),
+                        "chi2_dof": np.nan,
+                        "cramers_V": float("nan"),
+                        "odds_ratio": or_val,
+                        "or_ci95_lo": or_lo,
+                        "or_ci95_hi": or_hi,
+                        "p_value": f_p,
+                    }
+                )
+
+        fmo_summary[q] = {
+            "thresholds": thresholds,
+            "group_counts": group_counts,
+            "chi2": float(chi2),
+            "chi2_p": float(chi2_p),
+            "cramers_v": cramers_v,
+        }
+
+    df_fmo = pd.DataFrame(rows)
+    out_csv = os.path.join(output_dir, "true_fmo_quadrant_tests.csv")
+    df_fmo.to_csv(out_csv, index=False)
+    print(f"  Saved: {out_csv}")
+    return df_fmo, fmo_summary
+
+
+def plot_fig5_true_fmo_quadrants(df_co: pd.DataFrame, fmo_summary: dict, output_dir: str, cofactor: float):
+    """Fig 5: 表現型一致 FMO p99 象限 2D 散布図 (上段 1x3) + p95/p99 構成比棒グラフ (下段 1x2)。"""
+    fig = plt.figure(figsize=(16.2, 9.6), dpi=200, layout="constrained")
+    gs = gridspec.GridSpec(2, 6, figure=fig, height_ratios=[1.25, 1.0])
+
+    xlim = _compute_quantile_limits([df_co["_cd86_trans"].values], q_low=0.1, q_high=99.9, margin_frac=0.06)
+    ylim = _compute_quantile_limits([df_co["_cd206_trans"].values], q_low=0.1, q_high=99.9, margin_frac=0.06)
+
+    shared_vmax = 1.0
+    for g in GROUP_ORDER:
+        sub_g = df_co[df_co["group"] == g]
+        _, _, _, vmax_g = _compute_point_densities(
+            sub_g["_cd86_trans"].values, sub_g["_cd206_trans"].values, xlim, ylim, bins_2d=120
+        )
+        shared_vmax = max(shared_vmax, vmax_g)
+
+    q99 = fmo_summary[99.0]
+    xlabel = f"CD86: {COL_CD86} (ArcSinh, cofactor={cofactor:g})"
+    ylabel = f"CD206: {COL_CD206} (ArcSinh, cofactor={cofactor:g})"
+
+    top_axes = []
+    last_sc = None
+    for idx, g in enumerate(GROUP_ORDER):
+        ax = fig.add_subplot(gs[0, idx * 2:(idx + 1) * 2])
+        top_axes.append(ax)
+        sub_g = df_co[df_co["group"] == g]
+        x, y = sub_g["_cd86_trans"].values, sub_g["_cd206_trans"].values
+        xs, ys, zs, _ = _compute_point_densities(x, y, xlim, ylim, bins_2d=120)
+        last_sc = ax.scatter(
+            xs, ys, c=zs, cmap="jet", norm=LogNorm(vmin=1.0, vmax=shared_vmax),
+            s=2.8, linewidths=0, alpha=0.85, rasterized=True
+        )
+        x_thr = q99["thresholds"][g]["x_thr"]
+        y_thr = q99["thresholds"][g]["y_thr"]
+        ax.axvline(x_thr, color="#222222", linestyle="--", linewidth=1.2, zorder=5)
+        ax.axhline(y_thr, color="#222222", linestyle="--", linewidth=1.2, zorder=5)
+
+        cnts = q99["group_counts"][g]
+        n_g = len(sub_g)
+        bbox_kw = dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#cccccc", alpha=0.92)
+        ax.text(0.03, 0.97, f"Q1: CD206+\n{100*cnts['Q1_CD206_pos']/n_g:.1f}%", transform=ax.transAxes, ha="left", va="top", fontsize=8, bbox=bbox_kw, zorder=8)
+        ax.text(0.97, 0.97, f"Q2: Double+\n{100*cnts['Q2_Double_pos']/n_g:.1f}%", transform=ax.transAxes, ha="right", va="top", fontsize=8, bbox=bbox_kw, zorder=8)
+        ax.text(0.03, 0.03, f"Q3: Double-\n{100*cnts['Q3_Double_neg']/n_g:.1f}%", transform=ax.transAxes, ha="left", va="bottom", fontsize=8, bbox=bbox_kw, zorder=8)
+        ax.text(0.97, 0.03, f"Q4: CD86+\n{100*cnts['Q4_CD86_pos']/n_g:.1f}%", transform=ax.transAxes, ha="right", va="bottom", fontsize=8, bbox=bbox_kw, zorder=8)
+
+        ax.set_xlim(xlim)
+        ax.set_ylim(ylim)
+        ax.set_xlabel(xlabel, fontsize=10)
+        if idx == 0:
+            ax.set_ylabel(ylabel, fontsize=10)
+        else:
+            ax.tick_params(labelleft=False)
+        ax.set_title(
+            f"{sub_g['well'].iloc[0]}: {g} Co-stain (n={n_g:,})\n"
+            f"FMO p99: x={x_thr:.2f}, y={y_thr:.2f}",
+            fontsize=10.5,
+            fontweight="bold",
+        )
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    if last_sc is not None:
+        fig.colorbar(last_sc, ax=top_axes, label="Event Density (count/bin)", shrink=0.92, pad=0.015)
+
+    for idx, q in enumerate((95.0, 99.0)):
+        ax = fig.add_subplot(gs[1, idx * 3:(idx + 1) * 3])
+        fs = fmo_summary[q]
+        bottoms = np.zeros(len(GROUP_ORDER))
+        x_idx = np.arange(len(GROUP_ORDER))
+
+        for qname in TRUE_FMO_QUADRANT_ORDER:
+            pcts = np.array([100.0 * fs["group_counts"][g][qname] / sum(fs["group_counts"][g].values()) for g in GROUP_ORDER])
+            ax.bar(
+                x_idx, pcts, bottom=bottoms, width=0.55, color=TRUE_FMO_QUADRANT_COLORS[qname],
+                edgecolor="white", linewidth=0.8, label=TRUE_FMO_QUADRANT_LABELS[qname]
+            )
+            for bx, by_bot, val in zip(x_idx, bottoms, pcts):
+                if val >= 6.5:
+                    ax.text(bx, by_bot + val * 0.5, f"{val:.1f}%", ha="center", va="center", fontsize=8.8, color="white", fontweight="bold")
+            bottoms += pcts
+
+        ax.set_xticks(x_idx)
+        ax.set_xticklabels([f"{g}_co" for g in GROUP_ORDER], fontsize=10.5)
+        ax.set_ylim(0, 108)
+        ax.set_ylabel("Percentage of Events (%)", fontsize=10.5)
+        ax.set_title(
+            f"Quadrant Composition (True Matched FMO p{q:g})\n"
+            f"χ² = {fs['chi2']:,.1f}, {format_p_label(fs['chi2_p'])}, Cramér's V = {fs['cramers_v']:.3f}",
+            fontsize=11,
+            fontweight="bold",
+        )
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        if idx == 1:
+            ax.legend(fontsize=8.5, loc="upper left", bbox_to_anchor=(1.02, 1.0), frameon=True, facecolor="white", edgecolor="#cccccc")
+
+    fig.suptitle("True Phenotype-Matched FMO Quadrant Analysis of Co-stain Polarization (Gated, After Unmixing)", fontsize=13.5, fontweight="bold")
+    out_path = os.path.join(output_dir, "fig5_costain_true_fmo_quadrants.png")
     fig.savefig(out_path, dpi=200, bbox_inches="tight")
     plt.close(fig)
     print(f"  Saved: {out_path}")
@@ -989,6 +1265,8 @@ def main():
     parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR, help="出力ディレクトリ")
     parser.add_argument("--min-fsc", type=float, default=200000.0, help="FSC - Area 下限閾値")
     parser.add_argument("--min-ssc", type=float, default=200000.0, help="SSC - Area 下限閾値")
+    parser.add_argument("--no-gate", action="store_true", help="入力 CSV に対して追加の散乱光フィルタを掛けない")
+    parser.add_argument("--gate-json", type=str, default=None, help="GUI等で作成した2Dゲート JSON ファイルパス")
     parser.add_argument("--cofactor", type=float, default=COFACTOR, help="ArcSinh cofactor")
     args = parser.parse_args()
 
@@ -996,7 +1274,12 @@ def main():
     configure_japanese_font()
     os.makedirs(args.output_dir, exist_ok=True)
 
-    df_all = load_and_filter_csv(args.csv, cofactor=args.cofactor, min_fsc=args.min_fsc, min_ssc=args.min_ssc)
+    gate_dict = None if args.no_gate else (load_gate_json(args.gate_json) if args.gate_json else None)
+    fsc_th = None if args.no_gate else args.min_fsc
+    ssc_th = None if args.no_gate else args.min_ssc
+    df_all = load_and_filter_csv(
+        args.csv, cofactor=args.cofactor, min_fsc=fsc_th, min_ssc=ssc_th, gate_dict=gate_dict
+    )
     df_co = df_all[df_all["condition"] == "co"].copy()
     if df_co.empty:
         raise ValueError("共染色 ('co') データが見つかりません。")
@@ -1023,11 +1306,18 @@ def main():
     print("[3/3] Running M0_co baseline quadrant tests...")
     _, quad_summary = run_quadrant_baseline_analysis(df_co, args.output_dir)
 
+    true_fmo_summary = None
+    if has_true_fmo_controls(df_all):
+        print("[3b] True phenotype-matched FMO controls detected; running FMO quadrant tests...")
+        _, true_fmo_summary = run_true_fmo_quadrant_analysis(df_all, df_co, args.output_dir)
+
     print("\nGenerating polarization figures...")
     plot_fig1_violin_box(df_co, df_uni, args.output_dir, cofactor=args.cofactor)
     plot_fig2_effect_sizes(df_uni, args.output_dir)
     plot_fig3_quadrant_baseline(df_co, quad_summary, args.output_dir, cofactor=args.cofactor)
     plot_fig4_2d_cv(df_co, multi_info, args.output_dir, cofactor=args.cofactor)
+    if true_fmo_summary is not None:
+        plot_fig5_true_fmo_quadrants(df_co, true_fmo_summary, args.output_dir, cofactor=args.cofactor)
 
 
 if __name__ == "__main__":
